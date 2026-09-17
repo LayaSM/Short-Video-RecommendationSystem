@@ -1,0 +1,43 @@
+# ForYou config
+
+data:
+  kuairec_dir: "data/KuaiRec"
+  session_window: 20        # max interactions per session fed to the session encoder
+  min_interactions_per_user: 5
+
+embeddings:
+  hash_buckets: 2_000_000   # hashing-trick table size for user/item IDs
+  dim: 64
+
+retrieval:
+  batch_size: 1024
+  in_batch_negatives: true
+  epochs: 10
+  lr: 1e-3
+  top_k_candidates: 500
+
+ranking:
+  hidden_dims: [256, 128, 64]
+  num_experts: 4
+  tasks:
+    watch_completion:
+      weight: 0.4
+    like:
+      weight: 0.25
+    share:
+      weight: 0.2
+    skip:
+      weight: 0.15   # trained as a negative signal (down-weights the final score)
+  epochs: 10
+  lr: 5e-4
+
+exploration:
+  strategy: "epsilon_greedy"   # or "thompson_sampling"
+  epsilon: 0.1
+  cold_start_boost: 0.15       # extra score given to under-exposed items
+
+serving:
+  top_n_final: 30
+  target_p95_ms: 150
+  redis_url: "redis://localhost:6379/0"
+  embedding_cache_ttl_s: 3600
