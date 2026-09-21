@@ -13,7 +13,7 @@ retrieval:
   batch_size: 1024
   in_batch_negatives: true
   epochs: 10
-  lr: 1e-3
+  lr: 1.0e-3
   top_k_candidates: 500
 
 ranking:
@@ -29,7 +29,7 @@ ranking:
     skip:
       weight: 0.1
   epochs: 10
-  lr: 5e-4
+  lr: 5.0e-4
 
 exploration:
   strategy: "epsilon_greedy"   # or "thompson_sampling"
