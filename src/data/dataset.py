@@ -48,7 +48,7 @@ class InteractionDataset(Dataset):
             "session_history": torch.tensor(padded, dtype=torch.long),
             "session_len": torch.tensor(min(len(history), self.session_window), dtype=torch.long),
             "watch_completion": torch.tensor(labels.watch_completion, dtype=torch.float32),
-            "like": torch.tensor(labels.like, dtype=torch.float32),
-            "share": torch.tensor(labels.share, dtype=torch.float32),
+            "rewatch": torch.tensor(labels.rewatch, dtype=torch.float32),
+            "high_rewatch": torch.tensor(labels.high_rewatch, dtype=torch.float32),
             "skip": torch.tensor(labels.skip, dtype=torch.float32),
         }

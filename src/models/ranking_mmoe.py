@@ -40,7 +40,7 @@ class Gate(nn.Module):
 
 
 class MMoERankingModel(nn.Module):
-    TASKS = ["watch_completion", "like", "share", "skip"]
+    TASKS = ["watch_completion", "rewatch", "high_rewatch", "skip"]
 
     def __init__(
         self,
@@ -77,13 +77,11 @@ class MMoERankingModel(nn.Module):
         return predictions
 
 
-def combine_score(predictions: dict[str, torch.Tensor], weights: dict[str, float]) -> torch.Tensor:
-    """Weighted combination into a single ranking score. `skip` is
-    subtracted rather than added since it's an explicit negative signal."""
+def combine_score(predictions, weights):
     score = (
         weights["watch_completion"] * predictions["watch_completion"]
-        + weights["like"] * predictions["like"]
-        + weights["share"] * predictions["share"]
+        + weights["rewatch"] * predictions["rewatch"]
+        + weights["high_rewatch"] * predictions["high_rewatch"]
         - weights["skip"] * predictions["skip"]
     )
     return score

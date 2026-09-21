@@ -26,18 +26,18 @@ def hash_id(raw_id: int | str, num_buckets: int) -> int:
 @dataclass
 class InteractionLabels:
     watch_completion: float  # watch_ratio clipped to [0, 1]
-    like: int
-    share: int
-    skip: int  # 1 if watch_ratio < 0.1
+    rewatch: int # watch_ratio > 1.0 — looped at least once
+    high_rewatch: int # watch_ratio > 2.0 — looped multiple times
+    skip: int  # watch_ratio < 0.3 — bailed early
 
 
 def build_labels(row: pd.Series) -> InteractionLabels:
     watch_ratio = float(row.get("watch_ratio", 0.0))
     return InteractionLabels(
         watch_completion=min(watch_ratio, 1.0),
-        like=int(row.get("like", 0)),
-        share=int(row.get("share", 0)),
-        skip=int(watch_ratio < 0.1),
+        rewatch=int(watch_ratio > 1.0),
+        high_rewatch=int(watch_ratio > 2.0),
+        skip=int(watch_ratio < 0.3),
     )
 
 

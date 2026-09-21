@@ -22,12 +22,12 @@ ranking:
   tasks:
     watch_completion:
       weight: 0.4
-    like:
-      weight: 0.25
-    share:
+    rewatch:
+      weight: 0.3
+    high_rewatch:
       weight: 0.2
     skip:
-      weight: 0.15   # trained as a negative signal (down-weights the final score)
+      weight: 0.1
   epochs: 10
   lr: 5e-4
 
