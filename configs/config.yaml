@@ -2,21 +2,28 @@
 
 data:
   kuairec_dir: "data/KuaiRec"
-  session_window: 20        # max interactions per session fed to the session encoder
-  min_interactions_per_user: 5
+  session_window: 20            # max prior in-session items fed to the session encoder
+  session_gap_seconds: 1800     # a longer pause than this starts a new session
+  holdout_start_date: 20200830  # big_matrix rows from this date on are never trained on
+
+artifacts_dir: "artifacts"
 
 embeddings:
-  hash_buckets: 2_000_000   # hashing-trick table size for user/item IDs
+  hash_buckets: 262_144   # hashing-trick table size; KuaiRec has ~10.7k videos, 7.2k users
   dim: 64
 
 retrieval:
-  batch_size: 1024
-  in_batch_negatives: true
-  epochs: 10
+  batch_size: 4096
+  epochs: 3
   lr: 1.0e-3
+  temperature: 0.1
+  positive_watch_ratio: 0.7     # only interactions watched at least this far are positives
+  unknown_user_rate: 0.05       # share of rows trained with the user masked, for cold users
   top_k_candidates: 500
+  index_backend: "auto"         # faiss | numpy | auto (numpy on macOS; see src/retrieval/faiss_index.py)
 
 ranking:
+  batch_size: 8192
   hidden_dims: [256, 128, 64]
   num_experts: 4
   tasks:
@@ -28,16 +35,15 @@ ranking:
       weight: 0.2
     skip:
       weight: 0.1
-  epochs: 10
+  epochs: 2
   lr: 5.0e-4
 
 exploration:
-  strategy: "epsilon_greedy"   # or "thompson_sampling"
-  epsilon: 0.1
-  cold_start_boost: 0.15       # extra score given to under-exposed items
+  epsilon: 0.1                  # per-slot chance of swapping in a lower-ranked candidate
+  cold_start_boost: 0.15        # extra score given to under-exposed items
+  cold_start_max_impressions: 50
 
 serving:
-  top_n_final: 30
   target_p95_ms: 150
-  redis_url: "redis://localhost:6379/0"
+  redis_url: "redis://localhost:6379/0"   # overridden by the REDIS_URL env var
   embedding_cache_ttl_s: 3600

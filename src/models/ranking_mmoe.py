@@ -1,12 +1,12 @@
 """
 Mixture-of-Experts multi-task ranking model. Takes the (user, candidate-item)
-pair surfaced by retrieval and jointly predicts watch-completion, like,
-share, and skip — the same shared-representation-plus-task-towers pattern
+pair surfaced by retrieval and jointly predicts watch-completion, rewatch,
+high-rewatch, and skip — the same shared-representation-plus-task-towers pattern
 described in ByteDance's Monolith paper, simplified to a standard MMoE.
 
 Predicting several correlated engagement signals from shared experts, rather
 than training one model per label, is what lets the ranking score reflect
-"will they actually watch this" and not just "will they tap like" — a single
+"will they actually watch this" and not just "will it loop" — a single
 metric is easy to game and doesn't match what the feed is actually trying to
 optimize.
 """

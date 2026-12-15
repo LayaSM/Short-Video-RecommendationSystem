@@ -1,62 +1,83 @@
 """
-Training loop for the MMoE multi-task ranking model.
+Trains the MMoE multi-task ranker on top of the frozen two-tower embeddings.
 
-Usage: python -m src.training.train_ranking
+Usage: python -m src.training.train_ranking   (after train_retrieval)
 """
 from __future__ import annotations
 
-import yaml
+import time
+
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
 
+from src.config import artifacts_dir, get_device, load_config
 from src.data.dataset import InteractionDataset
+from src.data.features import ranking_features
+from src.data.preprocessing import load_interactions
 from src.models.ranking_mmoe import MMoERankingModel
+from src.models.two_tower import TwoTowerModel
 
 
-def train(df, feature_fn, config_path: str = "configs/config.yaml"):
-    """
-    feature_fn: callable(batch) -> torch.Tensor of shape (batch, in_dim),
-        e.g. concatenating user/item embeddings from a trained two-tower model.
-    """
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f)
+def train(df, train_mask, two_tower, items, users, cfg: dict, device: torch.device) -> MMoERankingModel:
+    rc = cfg["ranking"]
+    dataset = InteractionDataset(df, cfg["data"]["session_window"], mask=train_mask)
+    loader = dataset.loader(rc["batch_size"])
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dataset = InteractionDataset(df, session_window=cfg["data"]["session_window"])
-    loader = DataLoader(dataset, batch_size=cfg["retrieval"]["batch_size"], shuffle=True)
+    # video_id and user_id are sorted in the artifact tables.
+    item_idx = torch.from_numpy(np.searchsorted(items["video_id"], df["video_id"].to_numpy()))
+    user_idx = torch.from_numpy(np.searchsorted(users["user_id"], df["user_id"].to_numpy()))
+    item_vec = torch.from_numpy(items["embedding"]).to(device)
+    item_dense = torch.from_numpy(items["dense"]).to(device)
+    user_dense = torch.from_numpy(users["dense"]).to(device)
 
-    model = MMoERankingModel(
-        in_dim=cfg["embeddings"]["dim"],
-        num_experts=cfg["ranking"]["num_experts"],
-        expert_hidden_dims=cfg["ranking"]["hidden_dims"],
-    ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["ranking"]["lr"])
+    in_dim = 3 * item_vec.shape[1] + user_dense.shape[1] + item_dense.shape[1]
+    model = MMoERankingModel(in_dim, rc["num_experts"], rc["hidden_dims"]).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=rc["lr"])
     bce = nn.BCELoss()
 
     model.train()
-    for epoch in range(cfg["ranking"]["epochs"]):
-        total_loss = 0.0
+    for epoch in range(rc["epochs"]):
+        start, total = time.time(), torch.zeros((), device=device)
         for batch in loader:
+            rows = batch.pop("row")
+            i, u = item_idx[rows].to(device), user_idx[rows].to(device)
             batch = {k: v.to(device) for k, v in batch.items()}
-            features = feature_fn(batch)
-
-            optimizer.zero_grad()
-            predictions = model(features)
+            with torch.no_grad():
+                user_vec = two_tower.encode_user(
+                    batch["user_hash"], batch["session_history"], batch["session_len"]
+                )
+            predictions = model(ranking_features(user_vec, item_vec[i], user_dense[u], item_dense[i]))
             loss = sum(
-                cfg["ranking"]["tasks"][task]["weight"] * bce(predictions[task], batch[task])
+                rc["tasks"][task]["weight"] * bce(predictions[task], batch[task])
                 for task in MMoERankingModel.TASKS
             )
+            optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
-        print(f"[ranking] epoch {epoch + 1}/{cfg['ranking']['epochs']}  loss={total_loss / len(loader):.4f}")
+            total += loss.detach()
+        print(
+            f"[ranking] epoch {epoch + 1}/{rc['epochs']}  loss={total.item() / len(loader):.4f}"
+            f"  ({time.time() - start:.0f}s)",
+            flush=True,
+        )
+    return model.eval()
 
-    return model
+
+def main() -> None:
+    cfg, device = load_config(), get_device()
+    torch.manual_seed(0)
+    out = artifacts_dir(cfg)
+    two_tower = TwoTowerModel(cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"])
+    two_tower.load_state_dict(torch.load(out / "two_tower.pt", map_location="cpu"))
+    two_tower.to(device).eval()
+    items, users = dict(np.load(out / "items.npz")), dict(np.load(out / "users.npz"))
+
+    df, train_mask = load_interactions(cfg)
+    model = train(df, train_mask, two_tower, items, users, cfg, device)
+    torch.save({"in_dim": model.experts[0].net[0].in_features, "state_dict": model.state_dict()}, out / "ranking.pt")
+    print(f"Saved ranking model to {out / 'ranking.pt'}")
 
 
 if __name__ == "__main__":
-    raise SystemExit(
-        "Load a preprocessed interactions DataFrame, define feature_fn using "
-        "the trained two-tower model's embeddings, and call train(df, feature_fn)."
-    )
+    main()

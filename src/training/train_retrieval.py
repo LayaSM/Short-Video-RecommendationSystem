@@ -1,48 +1,77 @@
 """
-Training loop for the two-tower retrieval model with in-batch negatives.
+Trains the two-tower retrieval model with in-batch negatives, then embeds the
+whole catalog for the FAISS index.
 
 Usage: python -m src.training.train_retrieval
 """
 from __future__ import annotations
 
-import yaml
-import torch
-from torch.utils.data import DataLoader
+import time
 
+import numpy as np
+import torch
+
+from src.config import artifacts_dir, get_device, load_config
 from src.data.dataset import InteractionDataset
+from src.data.features import build_item_table, build_user_table
+from src.data.preprocessing import load_interactions
 from src.models.two_tower import TwoTowerModel, in_batch_negative_loss
 
 
-def train(df, config_path: str = "configs/config.yaml"):
-    with open(config_path) as f:
-        cfg = yaml.safe_load(f)
+def train(df, train_mask: np.ndarray, cfg: dict, device: torch.device) -> TwoTowerModel:
+    rc = cfg["retrieval"]
+    positives = train_mask & (df["watch_ratio"] >= rc["positive_watch_ratio"]).to_numpy()
+    dataset = InteractionDataset(df, cfg["data"]["session_window"], mask=positives)
+    loader = dataset.loader(rc["batch_size"])
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dataset = InteractionDataset(df, session_window=cfg["data"]["session_window"])
-    loader = DataLoader(dataset, batch_size=cfg["retrieval"]["batch_size"], shuffle=True)
+    counts = np.bincount(dataset.item_hash[dataset.rows], minlength=cfg["embeddings"]["hash_buckets"])
+    log_q = torch.from_numpy(np.log(np.maximum(counts, 1) / len(dataset))).float().to(device)
 
-    model = TwoTowerModel(num_buckets=cfg["embeddings"]["hash_buckets"]).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["retrieval"]["lr"])
+    model = TwoTowerModel(cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"]).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=rc["lr"])
 
     model.train()
-    for epoch in range(cfg["retrieval"]["epochs"]):
-        total_loss = 0.0
+    for epoch in range(rc["epochs"]):
+        start, total = time.time(), torch.zeros((), device=device)
         for batch in loader:
             batch = {k: v.to(device) for k, v in batch.items()}
+            # Hide some users so the tower also learns to serve unknown ones (bucket 0).
+            known = torch.rand(len(batch["user_hash"]), device=device) >= rc["unknown_user_rate"]
+            batch["user_hash"] = batch["user_hash"] * known
+
             optimizer.zero_grad()
-            similarity = model(batch)
-            loss = in_batch_negative_loss(similarity)
+            loss = in_batch_negative_loss(
+                model(batch), batch["item_hash"], log_q[batch["item_hash"]], rc["temperature"]
+            )
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
-        print(f"[retrieval] epoch {epoch + 1}/{cfg['retrieval']['epochs']}  loss={total_loss / len(loader):.4f}")
+            total += loss.detach()
+        print(
+            f"[retrieval] epoch {epoch + 1}/{rc['epochs']}  loss={total.item() / len(loader):.4f}"
+            f"  ({time.time() - start:.0f}s)",
+            flush=True,
+        )
+    return model.eval()
 
-    return model
+
+def main() -> None:
+    cfg, device = load_config(), get_device()
+    torch.manual_seed(0)
+    out = artifacts_dir(cfg)
+    out.mkdir(parents=True, exist_ok=True)
+
+    df, train_mask = load_interactions(cfg)
+    print(f"{train_mask.sum():,} training rows, {(~train_mask).sum():,} held out; device={device}", flush=True)
+    model = train(df, train_mask, cfg, device)
+
+    items = build_item_table(df, train_mask)
+    with torch.no_grad():
+        items["embedding"] = model.encode_item(torch.from_numpy(items["item_hash"]).to(device)).cpu().numpy()
+    torch.save(model.state_dict(), out / "two_tower.pt")
+    np.savez(out / "items.npz", **items)
+    np.savez(out / "users.npz", **build_user_table(df, train_mask))
+    print(f"Saved two-tower model and {len(items['video_id']):,} item embeddings to {out}")
 
 
 if __name__ == "__main__":
-    # TODO: load preprocessed KuaiRec dataframe here (see src/data/preprocessing.py)
-    raise SystemExit(
-        "Load a preprocessed interactions DataFrame and call train(df) — "
-        "see src/data/preprocessing.py for build_sessions()/encode_ids()."
-    )
+    main()

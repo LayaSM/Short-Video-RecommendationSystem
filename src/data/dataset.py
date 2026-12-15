@@ -1,54 +1,58 @@
 """
-PyTorch Dataset over preprocessed KuaiRec interactions, yielding
-(user_hash, item_hash, session_item_hashes, labels) tuples.
+PyTorch Dataset over preprocessed KuaiRec interactions. Whole batches are
+assembled with numpy indexing (via `__getitems__`), since looking rows up one
+at a time in pandas is far too slow for 12.5M interactions.
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
 from src.data.preprocessing import build_labels
 
 
 class InteractionDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, session_window: int = 20):
+    def __init__(self, df: pd.DataFrame, session_window: int = 20, mask: np.ndarray | None = None):
         """
-        df must already have `user_hash`, `item_hash`, `session_id`,
-        `position_in_session` columns (see preprocessing.py).
+        df: output of build_sessions() + encode_ids(), in that row order.
+        mask: which rows to serve as examples. History is still drawn from all
+            of df, so masked-out rows (e.g. skips) stay visible as context.
         """
-        self.df = df.reset_index(drop=True)
         self.session_window = session_window
-        # Pre-group session history so __getitem__ stays O(1)-ish.
-        self._session_history = (
-            df.sort_values("position_in_session")
-            .groupby("session_id")["item_hash"]
-            .apply(list)
-            .to_dict()
-        )
+        self.user_hash = df["user_hash"].to_numpy(np.int64)
+        self.item_hash = df["item_hash"].to_numpy(np.int64)
+        self.position = df["position_in_session"].to_numpy(np.int64)
+        self.labels = build_labels(df["watch_ratio"].to_numpy())
+        self.rows = np.arange(len(df)) if mask is None else np.flatnonzero(mask)
 
     def __len__(self) -> int:
-        return len(self.df)
+        return len(self.rows)
 
-    def __getitem__(self, idx: int):
-        row = self.df.iloc[idx]
-        labels = build_labels(row)
+    def history(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Right-padded in-session items strictly before each row, oldest first."""
+        length = np.minimum(self.position[rows], self.session_window)
+        offsets = np.arange(self.session_window)
+        idx = (rows - length)[:, None] + offsets
+        valid = offsets < length[:, None]
+        return np.where(valid, self.item_hash[np.where(valid, idx, 0)], 0), length
 
-        history = self._session_history.get(row["session_id"], [])
-        history = history[: row["position_in_session"]]  # only prior items, no leakage
-        history = history[-self.session_window :]
-        padded = np.zeros(self.session_window, dtype=np.int64)
-        if history:
-            padded[-len(history) :] = history
-
-        return {
-            "user_hash": torch.tensor(row["user_hash"], dtype=torch.long),
-            "item_hash": torch.tensor(row["item_hash"], dtype=torch.long),
-            "session_history": torch.tensor(padded, dtype=torch.long),
-            "session_len": torch.tensor(min(len(history), self.session_window), dtype=torch.long),
-            "watch_completion": torch.tensor(labels.watch_completion, dtype=torch.float32),
-            "rewatch": torch.tensor(labels.rewatch, dtype=torch.float32),
-            "high_rewatch": torch.tensor(labels.high_rewatch, dtype=torch.float32),
-            "skip": torch.tensor(labels.skip, dtype=torch.float32),
+    def __getitems__(self, indices) -> dict[str, torch.Tensor]:
+        rows = self.rows[np.asarray(indices)]
+        hist, length = self.history(rows)
+        batch = {
+            "row": rows,
+            "user_hash": self.user_hash[rows],
+            "item_hash": self.item_hash[rows],
+            "session_history": hist,
+            "session_len": length,
+            **{k: v[rows] for k, v in self.labels.items()},
         }
+        return {k: torch.from_numpy(v) for k, v in batch.items()}
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        return {k: v[0] for k, v in self.__getitems__([idx]).items()}
+
+    def loader(self, batch_size: int, shuffle: bool = True) -> DataLoader:
+        return DataLoader(self, batch_size=batch_size, shuffle=shuffle, collate_fn=lambda b: b)

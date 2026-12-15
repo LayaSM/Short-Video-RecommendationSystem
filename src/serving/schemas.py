@@ -1,10 +1,10 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class RecommendRequest(BaseModel):
     user_id: str
     session_item_ids: list[str] = []  # most recent items in this session, chronological
-    n: int = 30
+    n: int = Field(default=30, ge=1, le=100)
 
 
 class RankedItem(BaseModel):

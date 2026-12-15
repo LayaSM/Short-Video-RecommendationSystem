@@ -58,8 +58,27 @@ class TwoTowerModel(nn.Module):
         return user_vec @ item_vec.T  # row i, col j = sim(user_i, item_j)
 
 
-def in_batch_negative_loss(similarity_matrix: torch.Tensor) -> torch.Tensor:
+def in_batch_negative_loss(
+    similarity_matrix: torch.Tensor,
+    item_hash: torch.Tensor | None = None,
+    log_q: torch.Tensor | None = None,
+    temperature: float = 1.0,
+) -> torch.Tensor:
     """Cross-entropy over each row, treating the diagonal (matching pair) as
-    the positive class and every other item in the batch as a negative."""
-    targets = torch.arange(similarity_matrix.size(0), device=similarity_matrix.device)
-    return F.cross_entropy(similarity_matrix, targets)
+    the positive class and every other item in the batch as a negative.
+
+    temperature: cosine similarities only span [-1, 1], so without scaling the
+        softmax stays almost flat and the model barely learns.
+    log_q: log sampling probability of each item. Popular videos show up as
+        negatives more often; subtracting this corrects for that bias.
+    item_hash: masks other rows holding the same video, which are not negatives.
+    """
+    logits = similarity_matrix / temperature
+    if log_q is not None:
+        logits = logits - log_q.unsqueeze(0)
+    if item_hash is not None:
+        same = item_hash.unsqueeze(0) == item_hash.unsqueeze(1)
+        same.fill_diagonal_(False)
+        logits = logits.masked_fill(same, torch.finfo(logits.dtype).min)
+    targets = torch.arange(logits.size(0), device=logits.device)
+    return F.cross_entropy(logits, targets)

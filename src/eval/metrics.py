@@ -1,7 +1,5 @@
 """
-Offline ranking metrics: NDCG@k, recall@k, and coverage/diversity —
-fully implemented and unit-tested (see tests/test_metrics.py), unlike the
-rest of the scaffold which is skeleton code to build against.
+Offline ranking metrics: NDCG@k, recall@k, precision@k, coverage, diversity.
 """
 from __future__ import annotations
 
@@ -36,6 +34,11 @@ def recall_at_k(ranked_item_ids: list, relevant_item_ids: set, k: int) -> float:
         return 0.0
     hit = len(set(ranked_item_ids[:k]) & relevant_item_ids)
     return hit / len(relevant_item_ids)
+
+
+def precision_at_k(ranked_item_ids: list, relevant_item_ids: set, k: int) -> float:
+    top = list(ranked_item_ids[:k])
+    return sum(item in relevant_item_ids for item in top) / len(top) if top else 0.0
 
 
 def catalog_coverage(all_recommended_item_ids: list[list], catalog_size: int) -> float:

@@ -20,20 +20,15 @@ class SessionEncoder(nn.Module):
 
     def forward(self, session_history: torch.Tensor, session_len: torch.Tensor) -> torch.Tensor:
         """
-        session_history: (batch, window) item-hash IDs, left-padded with 0
+        session_history: (batch, window) item-hash IDs, oldest first, RIGHT-padded with 0
         session_len:      (batch,) number of real (non-pad) items per row
         returns:           (batch, hidden_dim) short-term intent vector
         """
-        embedded = self.item_embedding(session_history)  # (batch, window, embed_dim)
+        outputs, _ = self.gru(self.item_embedding(session_history))  # (batch, window, hidden_dim)
 
-        # Pack so the GRU ignores padding rather than treating it as signal.
-        lengths_clamped = session_len.clamp(min=1).cpu()
-        packed = nn.utils.rnn.pack_padded_sequence(
-            embedded, lengths_clamped, batch_first=True, enforce_sorted=False
-        )
-        _, h_n = self.gru(packed)  # h_n: (1, batch, hidden_dim)
+        # Read the state at the last real item, so trailing padding has no effect.
+        last = (session_len - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, self.hidden_dim)
+        intent = outputs.gather(1, last).squeeze(1)
 
-        intent = h_n.squeeze(0)
         # Zero out sessions with no real history (cold session / first interaction).
-        has_history = (session_len > 0).float().unsqueeze(-1)
-        return intent * has_history
+        return intent * (session_len > 0).to(intent.dtype).unsqueeze(-1)
