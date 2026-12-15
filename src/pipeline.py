@@ -14,7 +14,7 @@ from src.config import artifacts_dir
 from src.data.features import ranking_features
 from src.data.preprocessing import hash_id
 from src.models.ranking_mmoe import MMoERankingModel, combine_score
-from src.models.two_tower import TwoTowerModel
+from src.models.two_tower import TwoTowerModel, load_two_tower
 from src.retrieval.faiss_index import ItemIndex
 
 ARTIFACT_FILES = ("two_tower.pt", "ranking.pt", "items.npz", "users.npz")
@@ -48,6 +48,9 @@ class Recommender:
         self.weights = {t: c["weight"] for t, c in cfg["ranking"]["tasks"].items()}
         self.index = ItemIndex(self.embeddings.shape[1], cfg["retrieval"].get("index_backend", "auto"))
         self.index.build(self.embeddings, np.arange(len(self.video_ids)))
+        # Column 0 of the item features: smoothed mean watch ratio in training.
+        self.quality = items["dense"][:, 0]
+        self.quality_order = np.argsort(-self.quality, kind="stable")
 
     @classmethod
     def load(cls, cfg: dict, directory: pathlib.Path | None = None) -> "Recommender":
@@ -55,8 +58,7 @@ class Recommender:
         missing = [f for f in ARTIFACT_FILES if not (directory / f).exists()]
         if missing:
             raise FileNotFoundError(f"Missing {', '.join(missing)} in {directory}; run the training steps first.")
-        two_tower = TwoTowerModel(cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"])
-        two_tower.load_state_dict(torch.load(directory / "two_tower.pt", map_location="cpu"))
+        two_tower = load_two_tower(directory / "two_tower.pt", cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"])
         saved = torch.load(directory / "ranking.pt", map_location="cpu")
         ranker = MMoERankingModel(saved["in_dim"], cfg["ranking"]["num_experts"], cfg["ranking"]["hidden_dims"])
         ranker.load_state_dict(saved["state_dict"])
@@ -82,11 +84,38 @@ class Recommender:
             torch.tensor([len(history)]),
         )[0].numpy()
 
-    def retrieve(self, user_vec: np.ndarray, k: int, exclude=()) -> np.ndarray:
-        """Top-k item rows for a user, minus videos already seen this session."""
+    def candidates(self, user_vec: np.ndarray, exclude=(), pool: np.ndarray | None = None) -> np.ndarray:
+        """Item rows for the ranker to score, from two sources:
+
+        - the two-tower model's nearest videos to the user, and
+        - `quality_candidates` of the best-watched videos overall, which the
+          tower (trained on what the feed showed next) tends to miss even
+          though they are what the ranker rates highest.
+
+        Videos in `exclude` (the current session) are skipped. `pool` limits
+        the choice to those item rows, as offline evaluation needs.
+        """
+        rc = self.cfg["retrieval"]
+        k = rc["top_k_candidates"]
+        quota = min(rc.get("quality_candidates", 0), k)
         seen = {self.item_row[int(v)] for v in exclude if str(v).isdigit() and int(v) in self.item_row}
-        found = self.index.search(user_vec, k + len(seen))[0][0]
-        return np.array([i for i in found if i not in seen][:k], dtype=np.int64)
+        if pool is None:
+            tower = self.index.search(user_vec, k + len(seen))[0][0]
+            by_quality = self.quality_order
+        else:
+            pool = np.asarray(pool)
+            tower = pool[np.argsort(-(self.embeddings[pool] @ user_vec), kind="stable")]
+            by_quality = pool[np.argsort(-self.quality[pool], kind="stable")]
+
+        picked: dict[int, None] = {}  # insertion-ordered set
+        tower = [int(i) for i in tower if i not in seen]
+        for source, limit in ((tower, k - quota), (by_quality, k), (tower, k)):
+            for i in source:
+                if len(picked) >= limit:
+                    break
+                if int(i) not in seen:
+                    picked.setdefault(int(i))
+        return np.fromiter(picked, dtype=np.int64)
 
     @torch.no_grad()
     def score(self, user_id, user_vec: np.ndarray, item_idx: np.ndarray) -> np.ndarray:
@@ -104,7 +133,7 @@ class Recommender:
     ) -> list[tuple[str, float]]:
         if user_vec is None:
             user_vec = self.embed_user(user_id, session_item_ids)
-        candidates = self.retrieve(user_vec, self.cfg["retrieval"]["top_k_candidates"], exclude=session_item_ids)
+        candidates = self.candidates(user_vec, exclude=session_item_ids)
         explore_cfg = self.cfg["exploration"]
         cold = self.impressions[candidates] < explore_cfg["cold_start_max_impressions"]
         scores = self.score(user_id, user_vec, candidates) + explore_cfg["cold_start_boost"] * cold

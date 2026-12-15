@@ -20,6 +20,9 @@ retrieval:
   positive_watch_ratio: 0.7     # only interactions watched at least this far are positives
   unknown_user_rate: 0.05       # share of rows trained with the user masked, for cold users
   top_k_candidates: 500
+  quality_candidates: 25        # of those, slots for the best-watched videos overall (see Recommender.candidates)
+  logq_correction: true         # correct in-batch negatives for popularity
+  item_features: false          # feed per-video watch stats to the item tower (tried: hurt recall, see README)
   index_backend: "auto"         # faiss | numpy | auto (numpy on macOS; see src/retrieval/faiss_index.py)
 
 ranking:

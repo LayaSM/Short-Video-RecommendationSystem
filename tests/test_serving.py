@@ -11,11 +11,12 @@ from src.serving.cache import EmbeddingCache
 from src.training import train_ranking, train_retrieval
 
 
-@pytest.fixture
-def recommender(cfg, interactions):
+@pytest.fixture(params=[False, True], ids=["id_only", "item_features"])
+def recommender(cfg, interactions, request):
+    cfg["retrieval"]["item_features"] = request.param
     device, mask = torch.device("cpu"), np.ones(len(interactions), dtype=bool)
-    two_tower = train_retrieval.train(interactions, mask, cfg, device)
     items, users = build_item_table(interactions, mask), build_user_table(interactions, mask)
+    two_tower = train_retrieval.train(interactions, mask, cfg, device, items)
     with torch.no_grad():
         items["embedding"] = two_tower.encode_item(torch.from_numpy(items["item_hash"])).numpy()
     ranker = train_ranking.train(interactions, mask, two_tower, items, users, cfg, device)
@@ -84,3 +85,24 @@ class _FakeDir:
         import pathlib
 
         return pathlib.Path(__file__)
+
+
+def test_candidates_reserve_slots_for_the_best_watched_videos(recommender):
+    recommender.cfg["retrieval"].update(top_k_candidates=10, quality_candidates=3)
+    vec = recommender.embed_user("4")
+    picked = recommender.candidates(vec)
+    assert len(picked) == len(set(picked)) == 10
+    assert set(recommender.quality_order[:3]) <= set(picked)
+
+    pool = np.arange(0, 30, 2)
+    restricted = recommender.candidates(vec, pool=pool)
+    assert len(restricted) == 10 and set(restricted) <= set(pool)
+
+    best = recommender.video_ids[recommender.quality_order[0]]
+    assert recommender.quality_order[0] not in recommender.candidates(vec, exclude=[str(best)])
+
+
+def test_without_a_quota_candidates_are_the_towers_nearest(recommender):
+    recommender.cfg["retrieval"].update(top_k_candidates=10, quality_candidates=0)
+    vec = recommender.embed_user("4")
+    assert recommender.candidates(vec).tolist() == recommender.index.search(vec, 10)[0][0].tolist()

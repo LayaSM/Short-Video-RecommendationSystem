@@ -38,3 +38,17 @@ def test_mmoe_predicts_probabilities_and_skip_lowers_the_score():
     weights = {"watch_completion": 0.4, "rewatch": 0.3, "high_rewatch": 0.2, "skip": 0.1}
     base = dict.fromkeys(weights, torch.tensor(0.5))
     assert combine_score({**base, "skip": torch.tensor(0.9)}, weights) < combine_score(base, weights)
+
+
+def test_item_features_feed_the_item_tower_and_survive_a_checkpoint(tmp_path):
+    from src.models.two_tower import load_two_tower, save_two_tower
+
+    model = TwoTowerModel(50, 8, item_feature_dim=2).eval()
+    model.set_item_features(torch.tensor([1]), torch.tensor([[5.0, -5.0]]))
+    before = model.encode_item(torch.tensor([1]))
+    model.set_item_features(torch.tensor([1]), torch.tensor([[0.0, 0.0]]))
+    assert not torch.allclose(before, model.encode_item(torch.tensor([1])))
+
+    save_two_tower(model, tmp_path / "m.pt")
+    loaded = load_two_tower(tmp_path / "m.pt", 50, 8)
+    assert torch.allclose(loaded.encode_item(torch.tensor([1, 2])), model.encode_item(torch.tensor([1, 2])))

@@ -6,10 +6,15 @@ Offline evaluation of the trained system against simple baselines.
 2. Ranking, on small_matrix: every user has watched (nearly) every video, so
    each recommendation has a known outcome instead of a guessed one.
 
-Usage: python -m src.eval.evaluate   (after both training steps)
+small_matrix users are split in half by a hash of their ID: choose settings
+on "val", and report "test" only once settings are fixed.
+
+Usage: python -m src.eval.evaluate [--split test|val|all] [--config path]
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 
 import numpy as np
@@ -66,6 +71,10 @@ def evaluate_retrieval(rec: Recommender, df, train_mask: np.ndarray, cfg: dict, 
     }
 
 
+def user_split(user_id) -> str:
+    return "val" if int(hashlib.md5(str(user_id).encode()).hexdigest(), 16) % 2 == 0 else "test"
+
+
 def evaluate_ranking(rec: Recommender, small, cfg: dict, k: int = 10) -> dict:
     small = small.assign(item=np.searchsorted(rec.video_ids, small["video_id"].to_numpy()))
     threshold = 1.0  # a "hit" is a video watched past its full length
@@ -86,9 +95,11 @@ def evaluate_ranking(rec: Recommender, small, cfg: dict, k: int = 10) -> dict:
     by_score = lambda items, s: items[np.argsort(-s, kind="stable")]
 
     def two_stage(user, items):
-        near = by_score(items, rec.embeddings[items] @ vecs[user])
-        head = near[: cfg["retrieval"]["top_k_candidates"]]
-        return np.concatenate([by_score(head, rec.score(user, vecs[user], head)), near[len(head) :]])
+        """The served path: candidates, then the ranker, then everything else."""
+        head = rec.candidates(vecs[user], pool=items)
+        rest = np.setdiff1d(items, head)
+        rest = by_score(rest, rec.embeddings[rest] @ vecs[user])
+        return np.concatenate([by_score(head, rec.score(user, vecs[user], head)), rest])
 
     policies = {
         "random": lambda u, items: rng.permutation(items),
@@ -119,14 +130,23 @@ def evaluate_ranking(rec: Recommender, small, cfg: dict, k: int = 10) -> dict:
 
 
 def main() -> None:
-    cfg = load_config()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--split", choices=["test", "val", "all"], default="test")
+    parser.add_argument("--config", default=None, help="defaults to configs/config.yaml")
+    parser.add_argument("--skip-retrieval", action="store_true")
+    args = parser.parse_args()
+    cfg = load_config(args.config) if args.config else load_config()
     rec = Recommender.load(cfg)
-    df, train_mask = load_interactions(cfg)
-    results = {
-        "retrieval": evaluate_retrieval(rec, df, train_mask, cfg),
-        "ranking": evaluate_ranking(rec, load_matrix(cfg, "small_matrix"), cfg),
-    }
-    (artifacts_dir(cfg) / "metrics.json").write_text(json.dumps(results, indent=2))
+
+    small = load_matrix(cfg, "small_matrix")
+    if args.split != "all":
+        small = small[small["user_id"].map(user_split) == args.split]
+    results = {"split": args.split}
+    if not args.skip_retrieval:
+        df, train_mask = load_interactions(cfg)
+        results["retrieval"] = evaluate_retrieval(rec, df, train_mask, cfg)
+    results["ranking"] = evaluate_ranking(rec, small, cfg)
+    (artifacts_dir(cfg) / f"metrics_{args.split}.json").write_text(json.dumps(results, indent=2))
     print(json.dumps(results, indent=2))
 
 

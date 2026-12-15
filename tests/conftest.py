@@ -10,7 +10,7 @@ from src.data.preprocessing import build_sessions, encode_ids
 def cfg():
     cfg = load_config()
     cfg["embeddings"] = {"hash_buckets": 512, "dim": 8}
-    cfg["retrieval"].update(batch_size=64, epochs=1, top_k_candidates=20)
+    cfg["retrieval"].update(batch_size=64, epochs=1, top_k_candidates=20, quality_candidates=5)
     cfg["ranking"].update(batch_size=64, epochs=1, hidden_dims=[16, 8], num_experts=2)
     return cfg
 

@@ -32,14 +32,21 @@ class Tower(nn.Module):
 
 
 class TwoTowerModel(nn.Module):
-    def __init__(self, num_buckets: int, embed_dim: int = 64, tower_out_dim: int = 64):
+    def __init__(self, num_buckets: int, embed_dim: int = 64, tower_out_dim: int = 64, item_feature_dim: int = 0):
+        """item_feature_dim: width of per-item side features (e.g. how well each
+        video is usually watched) fed to the item tower beside its ID embedding."""
         super().__init__()
         self.user_embedding = nn.Embedding(num_buckets, embed_dim, padding_idx=0)
         self.item_embedding = nn.Embedding(num_buckets, embed_dim, padding_idx=0)
         self.session_encoder = SessionEncoder(num_buckets, embed_dim)
 
         self.user_tower = Tower(embed_dim + self.session_encoder.hidden_dim, [128], tower_out_dim)
-        self.item_tower = Tower(embed_dim, [128], tower_out_dim)
+        self.item_tower = Tower(embed_dim + item_feature_dim, [128], tower_out_dim)
+        # Looked up by item hash; saved with the model so serving needs no extra file.
+        self.register_buffer("item_features", torch.zeros(num_buckets, item_feature_dim))
+
+    def set_item_features(self, item_hash: torch.Tensor, features: torch.Tensor) -> None:
+        self.item_features[item_hash] = features.to(self.item_features)
 
     def encode_user(
         self, user_hash: torch.Tensor, session_history: torch.Tensor, session_len: torch.Tensor
@@ -49,13 +56,27 @@ class TwoTowerModel(nn.Module):
         return self.user_tower(torch.cat([long_term, short_term], dim=-1))
 
     def encode_item(self, item_hash: torch.Tensor) -> torch.Tensor:
-        return self.item_tower(self.item_embedding(item_hash))
+        x = self.item_embedding(item_hash)
+        if self.item_features.shape[1]:
+            x = torch.cat([x, self.item_features[item_hash]], dim=-1)
+        return self.item_tower(x)
 
     def forward(self, batch: dict) -> torch.Tensor:
         """Returns the (batch, batch) similarity matrix for in-batch-negative training."""
         user_vec = self.encode_user(batch["user_hash"], batch["session_history"], batch["session_len"])
         item_vec = self.encode_item(batch["item_hash"])
         return user_vec @ item_vec.T  # row i, col j = sim(user_i, item_j)
+
+
+def save_two_tower(model: TwoTowerModel, path) -> None:
+    torch.save({"item_feature_dim": model.item_features.shape[1], "state_dict": model.state_dict()}, path)
+
+
+def load_two_tower(path, num_buckets: int, embed_dim: int) -> TwoTowerModel:
+    saved = torch.load(path, map_location="cpu")
+    model = TwoTowerModel(num_buckets, embed_dim, item_feature_dim=saved["item_feature_dim"])
+    model.load_state_dict(saved["state_dict"])
+    return model.eval()
 
 
 def in_batch_negative_loss(

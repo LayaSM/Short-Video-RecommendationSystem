@@ -5,6 +5,7 @@ Usage: python -m src.training.train_ranking   (after train_retrieval)
 """
 from __future__ import annotations
 
+import argparse
 import time
 
 import numpy as np
@@ -16,7 +17,7 @@ from src.data.dataset import InteractionDataset
 from src.data.features import ranking_features
 from src.data.preprocessing import load_interactions
 from src.models.ranking_mmoe import MMoERankingModel
-from src.models.two_tower import TwoTowerModel
+from src.models.two_tower import load_two_tower
 
 
 def train(df, train_mask, two_tower, items, users, cfg: dict, device: torch.device) -> MMoERankingModel:
@@ -65,12 +66,15 @@ def train(df, train_mask, two_tower, items, users, cfg: dict, device: torch.devi
 
 
 def main() -> None:
-    cfg, device = load_config(), get_device()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=None, help="defaults to configs/config.yaml")
+    args = parser.parse_args()
+    cfg = load_config(args.config) if args.config else load_config()
+    device = get_device()
     torch.manual_seed(0)
     out = artifacts_dir(cfg)
-    two_tower = TwoTowerModel(cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"])
-    two_tower.load_state_dict(torch.load(out / "two_tower.pt", map_location="cpu"))
-    two_tower.to(device).eval()
+    two_tower = load_two_tower(out / "two_tower.pt", cfg["embeddings"]["hash_buckets"], cfg["embeddings"]["dim"])
+    two_tower.to(device)
     items, users = dict(np.load(out / "items.npz")), dict(np.load(out / "users.npz"))
 
     df, train_mask = load_interactions(cfg)

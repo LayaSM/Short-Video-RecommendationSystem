@@ -30,7 +30,9 @@ and low-latency serving.
 1. **Retrieval** (`src/models/two_tower.py`, `src/retrieval/faiss_index.py`) —
    user and item towers trained with in-batch negatives (temperature-scaled,
    with popularity (logQ) correction and same-video masking). Item vectors
-   are precomputed and searched by inner product for the top 500 candidates.
+   are precomputed and searched by inner product. Of the 500 candidates, 475
+   come from the towers and 25 are the best-watched videos overall; see
+   "What the numbers say" for why.
 2. **Ranking** (`src/models/ranking_mmoe.py`) — Multi-gate Mixture-of-Experts
    predicting watch completion, rewatch (>1× length), high rewatch (>2×) and
    skip (<0.3×), all derived from watch_ratio. Inputs: both tower vectors,
@@ -59,7 +61,9 @@ KuaiRec has no like or share labels per interaction.
 - **Retrieval test:** `big_matrix` from 2020-08-30 on: the 7 held-out days.
 - **Ranking test:** `small_matrix`, where 1,411 users each watched nearly all
   of the same 3,327 videos, so every ranked video has a known outcome. It
-  shares no user-video pairs with `big_matrix`.
+  shares no user-video pairs with `big_matrix`. Its users are split in half
+  by a hash of their ID: settings were chosen on the validation half (703
+  users), and the results below are from the test half (708 users).
 
 ## Setup and running
 
@@ -70,7 +74,7 @@ python data/download_kuairec.py --zip-path <path-to-KuaiRec.zip>   # or symlink 
 
 python -m src.training.train_retrieval   # ~2.5 min on an M-series Mac (MPS)
 python -m src.training.train_ranking     # ~1 min
-python -m src.eval.evaluate              # writes artifacts/metrics.json
+python -m src.eval.evaluate              # test half; --split val while tuning. Writes artifacts/metrics_<split>.json
 pytest
 
 uvicorn src.serving.main:app --port 8000
@@ -87,7 +91,7 @@ Training writes to `artifacts/`, which is git-ignored. Set `DEVICE=cpu` (or
 
 ## Results
 
-Single run, seed 0, default config. No hyperparameters were tuned on the test sets.
+Single run, seed 0, default config. Settings were chosen on the validation half only.
 
 **Retrieval**: recall@k of the next video a user watched at least 70% of, on
 the held-out days, ranked against the full 10,728-video catalog (48,725
@@ -103,44 +107,53 @@ service never re-recommends them).
 27% of held-out targets are videos never seen in training, which no model
 here can retrieve; on the rest, the full model reaches recall@500 = 0.47.
 
-**Ranking**: top 10 for each `small_matrix` user out of the 3,327 videos.
-Relevance for NDCG is watch ratio capped at 2; a "hit" for precision is a
-video watched past its full length.
+**Ranking**: top 10 for each test-half `small_matrix` user out of the 3,327
+videos. Relevance for NDCG is watch ratio capped at 2; a "hit" for precision
+is a video watched past its full length.
 
 | Policy | NDCG@10 | precision@10 | catalog coverage | diversity |
 |---|---|---|---|---|
-| Random | 0.416 | 0.323 | 98.8% | 0.71 |
-| Popularity | 0.327 | 0.294 | 0.3% | 0.73 |
-| Item mean watch ratio | 0.884 | 0.910 | 0.4% | 0.71 |
-| Retrieval only | 0.364 | 0.197 | 2.6% | 0.62 |
-| **MMoE ranker** | **0.886** | **0.911** | 0.5% | 0.78 |
-| Retrieval → ranker (served path) | 0.760 | 0.813 | 1.8% | 0.69 |
+| Random | 0.424 | 0.339 | 88.5% | 0.71 |
+| Popularity | 0.328 | 0.294 | 0.3% | 0.73 |
+| Item mean watch ratio | 0.888 | 0.915 | 0.4% | 0.71 |
+| Retrieval only | 0.363 | 0.195 | 2.2% | 0.62 |
+| MMoE ranker over every video | 0.893 | 0.916 | 0.5% | 0.78 |
+| Served path, tower candidates only (before) | 0.760 | 0.817 | 1.6% | 0.69 |
+| **Served path, tower + 25 best-watched (now)** | **0.893** | **0.916** | 0.5% | 0.78 |
 
 **Serving**: 1,000 sequential requests against a local uvicorn on an
-M-series Mac, Redis off: p50 2.7 ms, p95 3.0 ms, p99 3.4 ms (target p95: 150 ms).
+M-series Mac, Redis off: p50 2.8 ms, p95 3.1 ms, p99 3.4 ms (target p95: 150 ms).
 
 ### What the numbers say
 
 - **Session context is the strongest signal for retrieval:** it multiplies
   recall@500 about 4.6×. Part of this may reflect how Kuaishou's own feed
   chained videos within a session, not only user intent.
+- **Retrieval and ranking wanted different things.** The towers learn which
+  video the feed showed next; the ranker optimizes watch ratio. Taking only
+  the towers' top 500 left out the videos the ranker rates highest, costing
+  0.13 NDCG. Reserving 25 slots for the best-watched videos closes that gap
+  completely without changing what the towers retrieve. On validation, 10
+  slots already closed it; 25 kept the same NDCG and raised diversity from
+  0.69 to 0.78.
+- **Retraining the towers on watch quality was the worse fix.** Feeding each
+  video's watch statistics to the item tower (and dropping the logQ
+  correction) gained only 0.003 NDCG on validation once the 25 slots were in
+  place, but cut held-out recall@500 from 0.344 to 0.288. That option stays
+  in the config (`retrieval.item_features`, `retrieval.logq_correction`).
 - **The ranker barely beats one number per video.** Watch ratio on KuaiRec is
   dominated by the video itself (short videos loop), so "average watch ratio
-  per video" is already a strong ranker. The MMoE matches it and is more
+  per video" is already a strong ranker. The MMoE edges past it and is more
   diverse, but shows everyone nearly the same ~15 videos (0.5% coverage).
-- **The two stages are misaligned.** Retrieval learns which video comes next
-  in the feed log, while ranking optimizes watch ratio. Retrieval alone ranks
-  worse than random on this test, and narrowing to its top 500 costs the
-  served path ~0.13 NDCG compared with ranking every video.
+  Exploration (ε-greedy, cold-start boost) runs in serving but is left out of
+  these offline numbers.
 - **Note on popularity:** the most-shown videos in training are poor on the
   test set. Exposure counts reflect the logging feed, not preference.
 
 ### Next steps
 
-- Train retrieval on watch-ratio-weighted positives, or add item statistics
-  to the item tower, so its candidates suit the ranker.
-- Give the ranker its own user and item ID embeddings, and evaluate per-user
-  personalization rather than only aggregate NDCG.
+- Make the ranker personal: give it its own user and video ID embeddings,
+  and track per-user metrics rather than only aggregate NDCG.
 - Calibrate exploration (ε, cold-start boost) against coverage targets.
 
 ## Notes
